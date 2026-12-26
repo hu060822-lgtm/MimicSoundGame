@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import numpy as np
@@ -72,6 +73,13 @@ def pick_range(duration, start, length):
     return start, min(length or MAX_SECONDS, MAX_SECONDS, duration - start)
 
 
+def output_size(size):
+    """轉檔後的畫面大小，要跟 normalize 的 scale 算出一樣的比例。"""
+    w, h = size
+    k = min(1, (1280 if w > h else 720) / w)
+    return round(w * k) // 2 * 2, round(h * k) // 2 * 2
+
+
 def normalize(src, dst: Path, start=0.0, length=MAX_SECONDS):
     """轉成每支手機都能播的 H.264，不含聲音。"""
     d = describe(src)
@@ -116,14 +124,25 @@ def write_mp3(pcm, dst):
                     str(dst)], input=pcm.T.astype("<f4").tobytes(), capture_output=True, check=True, timeout=120)
 
 
-def frames(video, fps, width, height, crop=None):
+def swap_in(new, dst):
+    """Windows 上檔案正被讀取時會換不掉，等一下再試。"""
+    for wait in (0.2, 1, 3, None):
+        try:
+            return os.replace(new, dst)
+        except PermissionError:
+            if wait is None:
+                raise
+            time.sleep(wait)
+
+
+def frames(video, fps, width, height, crop=None, start=0.0, length=MAX_SECONDS):
     """逐張產生 BGR 畫面。crop = (y0, y1) 為比例。"""
     vf = f"fps={fps},scale={width}:{height}"
     h = height
     if crop:
         y0, h = int(crop[0] * height), int((crop[1] - crop[0]) * height) // 2 * 2
         vf += f",crop={width}:{h}:0:{y0}"
-    p = subprocess.Popen(["ffmpeg", "-v", "error", "-i", str(video), "-vf", vf, "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
+    p = subprocess.Popen(FF + ["-ss", str(start), "-i", str(video), "-map", "0:v:0", "-t", str(length), "-vf", vf, "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     size, i = width * h * 3, 0
     try:

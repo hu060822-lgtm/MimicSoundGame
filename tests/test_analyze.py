@@ -52,8 +52,38 @@ def test_voice_windows_join_without_gaps(tmp_path):
 
     from dubgame import analyze, media
     pcm = np.random.default_rng(0).uniform(-.5, .5, (2, int(13.3 * media.SR))).astype("f4")
-    m = N(separator=N(process=lambda sample_rate, samples: N(stems=[N(data=samples)])))
+    fake = N(voice=lambda x: x)
     total = np.zeros_like(pcm)
     for a, b in analyze.voice_windows(pcm.shape[1]):
-        total[:, a:b] += analyze.isolate_window(m, pcm, (a, b), [(0, 99)])
+        total[:, a:b] += analyze.isolate_window(fake, pcm, (a, b), [(0, 99)])
     assert np.abs(total - pcm).max() < 1e-3
+
+
+def test_fill_readings_finds_every_change_without_reading_all():
+    from dubgame.analyze import fill_readings
+    truth = list("aaaaaaaabbbbbbbb....cccccccccccc")
+    asked = []
+
+    def read(numbers):
+        asked.extend(numbers)
+        return [truth[n] for n in numbers]
+    known, source = fill_readings(len(truth), read, lambda a, b, x, y: x == y)
+    assert [known[s] for s in source] == truth
+    assert len(asked) == len(set(asked)) < len(truth) * 0.6
+    assert fill_readings(0, read, None) == ({}, [])
+
+
+def test_separator_rebuilds_sound(monkeypatch):
+    """模型原樣輸出時，低頻的聲音要原封不動回來。"""
+    from dubgame import separate
+    s = separate.Separator.__new__(separate.Separator)
+    s.bins, s.n = 2048, 6144
+    s.window = (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(s.n) / s.n)).astype("f4")
+    s.norm = np.zeros(separate.LENGTH + s.n, "f4")
+    for i in range(separate.FRAMES):
+        s.norm[i * separate.HOP:i * separate.HOP + s.n] += s.window ** 2
+    s.norm = np.maximum(s.norm, 1e-6)
+    s.run = lambda x: x
+    t = np.arange(200000) / 44100
+    x = np.stack([np.sin(2 * np.pi * 440 * t), np.sin(2 * np.pi * 900 * t)]).astype("f4") * 0.3
+    assert np.abs(s.voice(x) - x)[:, 6000:-6000].max() < 1e-2

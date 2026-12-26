@@ -9,6 +9,7 @@ import contextlib
 import re
 import unicodedata
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from pathlib import Path
 
@@ -44,27 +45,35 @@ def similar(a, b):
 
 # ---------- 字幕 ----------
 
-def _boxes(result):
-    if result.boxes is None:
-        return
-    for box, text, score in zip(result.boxes, result.txts, result.scores):
-        if score < 0.6 or not bare(text):
-            continue
-        xs, ys = box[:, 0], box[:, 1]
-        yield tidy(text), float(score), xs.min(), xs.max(), ys.min(), ys.max()
+def read_text(ocr, images, wanted):
+    """一次讀很多張畫面。wanted(x0, x1, y0, y1, 寬, 高) 說哪些框值得辨識，其他的跳過，省下大半時間。
+    每張回傳一串 (文字, 信心, x0, x1, y0, y1)。"""
+    from rapidocr.ch_ppocr_rec import TextRecInput
+    crops, where, out = [], [], [[] for _ in images]
+    for n, img in enumerate(images):
+        h, w = img.shape[:2]
+        found = ocr(img, use_det=True, use_cls=False, use_rec=False).boxes
+        for box in found if found is not None else ():
+            x0, x1, y0, y1 = box[:, 0].min(), box[:, 0].max(), box[:, 1].min(), box[:, 1].max()
+            if x1 - x0 >= 4 and y1 - y0 >= 4 and wanted(x0, x1, y0, y1, w, h):
+                crops.append(img[max(0, int(y0)):int(y1) + 1, max(0, int(x0)):int(x1) + 1])
+                where.append((n, x0, x1, y0, y1))
+    if crops:
+        read = ocr.text_rec(TextRecInput(img=crops))
+        for (n, *at), text, score in zip(where, read.txts, read.scores):
+            if score >= 0.6 and bare(text):
+                out[n].append((tidy(text), float(score), *at))
+    return out
 
 
-def find_subtitle_band(ocr, video, size, duration):
+def find_subtitle_band(ocr, video, size, duration, start=0.0):
     """字幕的特徵：同一個高度、水平置中、內容一直換。招牌和浮水印不會同時符合這三點。"""
     w, h = size
-    hits = []
     step = max(0.8, duration / 28)
-    total = 0
-    for n, (_, img) in enumerate(media.frames(video, 1 / step, w, h)):
-        total += 1
-        for text, _, x0, x1, y0, y1 in _boxes(ocr(img)):
-            if abs((x0 + x1) / 2 / w - 0.5) < 0.09:
-                hits.append((n, text, y0 / h, y1 / h))
+    images = [img for _, img in media.frames(video, 1 / step, w, h, start=start, length=duration)]
+    centred = lambda x0, x1, y0, y1, w, h: abs((x0 + x1) / 2 / w - 0.5) < 0.09
+    hits = [(n, text, y0 / h, y1 / h) for n, rows in enumerate(read_text(ocr, images, centred))
+            for text, _, x0, x1, y0, y1 in rows]
     best, best_score = None, 0
     for _, _, y0, y1 in hits:
         size_ = y1 - y0
@@ -85,28 +94,61 @@ def find_subtitle_band(ocr, video, size, duration):
     return max(0, top - tall * 1.5), min(1, bottom + tall * 1.5), tall
 
 
+def fill_readings(count, read, same, step=3):
+    """不必每張都讀：先隔幾張讀一次，前後一樣就當中間也一樣，不一樣才往中間找換字幕的那一刻。
+    read(一串編號) 回傳各張的內容，same(a, b, 內容a, 內容b) 說中間能不能略過。
+    回傳 (讀過的 {編號: 內容}, 每張該看哪一張的結果)。"""
+    if not count:
+        return {}, []
+    todo = sorted({*range(0, count, step), count - 1})
+    known = dict(zip(todo, read(todo)))
+    pairs = list(zip(todo, todo[1:]))
+    source = list(range(count))
+    while pairs:
+        split = []
+        for a, b in pairs:
+            if b - a < 2:
+                continue
+            if same(a, b, known[a], known[b]):
+                source[a + 1:b] = [a] * (b - a - 1)
+            else:
+                split.append((a, (a + b) // 2, b))
+        if split:
+            mids = [m for _, m, _ in split]
+            known.update(zip(mids, read(mids)))
+        pairs = [p for a, m, b in split for p in ((a, m), (m, b))]
+    return known, source
+
+
 def best_reading(votes):
     """多張畫面投票。最常見的讀法勝出；字一樣時選標點比較完整的。"""
     top, n = votes.most_common(1)[0]
     return max((t for t, v in votes.items() if bare(t) == bare(top) and v >= n * 0.2), key=len)
 
 
-def read_subtitles(ocr, video, size, band, fps=3):
+def read_subtitles(ocr, video, size, band, speech, start=0.0, length=media.MAX_SECONDS, fps=3):
     w, h = size
     top, bottom, tall = band
-    segs, last_img, last_text = [], None, ""
-    for t, img in media.frames(video, fps, w, h, (top, bottom)):
-        small = img[::4, ::4].astype("i2")
-        if last_img is not None and np.abs(small - last_img).mean() < 1.2:
-            text, score = last_text
-        else:
-            rows = [b for b in _boxes(ocr(img, use_cls=False))
-                    if abs((b[2] + b[3]) / 2 / w - 0.5) < 0.12 and 0.6 < (b[5] - b[4]) / h / tall < 1.6]
+    images = [img for _, img in media.frames(video, fps, w, h, (top, bottom), start, length)]
+    wanted = lambda x0, x1, y0, y1, *_: abs((x0 + x1) / 2 / w - 0.5) < 0.12 and 0.6 < (y1 - y0) / h / tall < 1.6
+
+    def read(numbers):
+        out = []
+        for rows in read_text(ocr, [images[n] for n in numbers], wanted):
             rows.sort(key=lambda b: (round((b[4] + b[5]) / 2 / (tall * h * 0.7)), b[2]))
-            text = " ".join(b[0] for b in rows)
-            score = float(np.mean([b[1] for b in rows])) if rows else 0
-            last_text = text, score
-            last_img = small
+            out.append((" ".join(b[0] for b in rows), float(np.mean([b[1] for b in rows])) if rows else 0))
+        return out
+
+    def same(a, b, x, y):
+        if bare(x[0]) and bare(y[0]):
+            return similar(x[0], y[0]) > 0.55
+        # 兩頭都沒字幕，中間又有人說話，就可能藏著一句很短的字幕
+        return not bare(x[0]) and not bare(y[0]) and not any(overlap(p, q, a / fps, b / fps) for p, q in speech)
+
+    known, source = fill_readings(len(images), read, same)
+    segs = []
+    for n, src in enumerate(source):
+        t, (text, score) = n / fps, known[src]
         if not bare(text):
             continue
         cur = next((s for s in reversed(segs[-2:]) if t - s["last"] < 2.6 / fps and similar(s["texts"][-1][0], text) > 0.55), None)
@@ -279,7 +321,7 @@ def assign_roles(lines, count=None):
 
 # ---------- 主流程 ----------
 
-CHUNK, FADE = 5.2, 0.25  # 模型一次固定處理 5.7 秒，切成剛好的長度最省時間
+CHUNK, FADE = 5.42, 0.25  # 加上兩頭的淡化，剛好是模型一次看的 5.92 秒
 
 
 def voice_windows(total):
@@ -293,14 +335,12 @@ def voice_windows(total):
     return out
 
 
-def isolate_window(m, pcm, window, speech):
+def isolate_window(separator, pcm, window, speech):
     """拿出一段裡的人聲，已乘上淡入淡出。附近沒人說話就直接當作沒有人聲。"""
     sr, (a, b) = media.SR, window
     piece, voice = pcm[:, a:b], np.zeros((2, b - a), "f4")
     if np.abs(piece).max() > 1e-4 and any(overlap(x - 0.5, y + 0.5, a / sr, b / sr) for x, y in speech):
-        raw = np.asarray(m.separator.process(sample_rate=sr, samples=np.ascontiguousarray(piece)).stems[0].data, "f4")
-        n = min(raw.shape[1], b - a)
-        voice[:, :n] = raw[:, :n]
+        voice[:] = separator.voice(piece)
     ramp = np.linspace(0, 1, int(2 * FADE * sr), dtype="f4")[:b - a]
     if a > 0:
         voice[:, :len(ramp)] *= ramp
@@ -309,20 +349,23 @@ def isolate_window(m, pcm, window, speech):
     return voice
 
 
-# 去人聲很慢，所以拆成一段一段的小工作在背景做，中間可以插進別人匯入的影片。
+# 去人聲做兩遍：先用快的模型，幾秒就能開錄；再用慢的模型重做一份更乾淨的，趕得上首映就換上去。
+# 拆成一段一段的小工作，中間可以插進別人匯入的影片。
 
-def backing_step(folder: Path, i):
+def backing_step(folder: Path, i, fine=False):
     """處理第 i 段，回傳總段數。最後一段做完就寫出 backing.mp3。"""
+    m = Models.get()
     pcm = np.load(folder / "original.npy", mmap_mode="r")
     windows = voice_windows(pcm.shape[1])
     voice = np.lib.format.open_memmap(folder / "voice.npy", "w+" if i == 0 else "r+", "float32", pcm.shape)
     a, b = windows[i]
-    voice[:, a:b] += isolate_window(Models.get(), pcm, windows[i], np.load(folder / "speech.npy"))
-    voice.flush()
+    voice[:, a:b] += isolate_window(m.fine_separator if fine else m.quick_separator, pcm, windows[i], np.load(folder / "speech.npy"))
     if i == len(windows) - 1:
-        media.write_mp3(np.asarray(pcm) - np.asarray(voice), folder / "backing.mp3")
+        media.write_mp3(pcm - voice, folder / "backing-new.mp3")
+        media.swap_in(folder / "backing-new.mp3", folder / "backing.mp3")
         del pcm, voice
-        clean_up(folder)
+        if fine:
+            clean_up(folder)
     return len(windows)
 
 
@@ -341,34 +384,38 @@ def clean_up(folder):
             (folder / name).unlink(missing_ok=True)
 
 
-def subtitles(m, video, w, h, duration):
+def subtitles(m, video, w, h, duration, speech, start=0.0):
     def size(long_side):
         k = long_side / max(w, h)
         return int(w * k) // 2 * 2, int(h * k) // 2 * 2
-    band = find_subtitle_band(m.ocr, video, size(640), duration)
-    return read_subtitles(m.ocr, video, size(960), band) if band else []
+    band = find_subtitle_band(m.ocr, video, size(640), duration, start)
+    return read_subtitles(m.ocr, video, size(960), band, speech, start, duration) if band else []
 
 
 def analyze(src: Path, out: Path, progress=lambda text, ratio: None, start=0.0, length=None):
+    info = media.describe(src)
     start, length = media.pick_range(media.probe(src), start, length)
-    progress("轉檔", 0.03)
-    w, h, duration = media.normalize(src, out / "video.mp4", start, length)
-    media.poster(out / "video.mp4", out / "poster.jpg", duration)
-    pcm = media.read_audio(src, duration, start)
-    media.write_mp3(pcm, out / "original.mp3")  # 校對台詞時要聽得到原本是誰在講
-    progress("載入辨識模型", 0.15)
+    progress("聽每一句台詞", 0.1)
     m = Models.get()
-
-    voice16 = media.resample_mono_16k(pcm)
-    np.save(out / "original.npy", pcm)
-    np.save(out / "speech.npy", np.array(speech_segments(m, voice16, sensitive=True), "f4").reshape(-1, 2))
-
-    # 直接聽原音：實測配樂蓋過人聲時也比先去背景再聽更準，還不用等
-    progress("聽每一句台詞", 0.2)
-    speech = speech_segments(m, voice16)
-    heard = [p for a, b in speech for p in transcribe(m, voice16, a, b)]
-    progress("讀取字幕", 0.4)
-    subs = subtitles(m, out / "video.mp4", w, h, duration)
+    with ThreadPoolExecutor(3) as pool:
+        # 轉檔、聽台詞、讀字幕互不相干，同時進行。字幕直接讀原檔，不等轉檔
+        video = pool.submit(media.normalize, src, out / "video.mp4", start, length)
+        pcm = media.read_audio(src, length, start)
+        extras = [pool.submit(media.write_mp3, pcm, out / "original.mp3"),  # 校對台詞時要聽得到原本是誰在講
+                  pool.submit(np.save, out / "original.npy", pcm)]
+        voice16 = media.resample_mono_16k(pcm)
+        speech = speech_segments(m, voice16)
+        subs = pool.submit(subtitles, m, src, *media.output_size(info["size"]), length, speech, start)
+        # 直接聽原音：實測配樂蓋過人聲時也比先去背景再聽更準，還不用等
+        heard = [p for a, b in speech for p in transcribe(m, voice16, a, b)]
+        np.save(out / "speech.npy", np.array(speech_segments(m, voice16, sensitive=True), "f4").reshape(-1, 2))
+        progress("讀取字幕", 0.5)
+        subs = subs.result()
+        progress("轉檔", 0.8)
+        w, h, duration = video.result()
+        media.poster(out / "video.mp4", out / "poster.jpg", duration)
+        for e in extras:
+            e.result()
 
     progress("分配角色", 0.95)
     lines = build_lines(subs, speech, heard)

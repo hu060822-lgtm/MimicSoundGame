@@ -54,9 +54,9 @@ def job_analyze(src, out, vid, start, length):
         src.unlink(missing_ok=True)
 
 
-def job_backing(folder, i):
+def job_backing(folder, i, fine):
     from .analyze import backing_step
-    return backing_step(Path(folder), i)
+    return backing_step(Path(folder), i, fine)
 
 
 def job_backing_fallback(folder):
@@ -247,15 +247,17 @@ class Server:
     async def backing(self, room, clip):
         """台詞出來後，在背景把人聲拿掉。"""
         alive = lambda: self.rooms.get(room.code) is room and clip.id in room.clips
-        try:
+
+        async def run(fine):
             i, total = 0, 1
-            while i < total:
-                if not alive():
-                    return
-                total = await self.heavy(job_backing, str(clip.folder), i)
+            while i < total and alive():
+                total = await self.heavy(job_backing, str(clip.folder), i, fine)
                 i += 1
-                clip.backing = i / total
-                room.changed()
+                if not fine:
+                    clip.backing = i / total
+                    room.changed()
+        try:
+            await run(fine=False)
         except Exception as e:
             if not alive():
                 return
@@ -269,6 +271,12 @@ class Server:
                 if room.clip_id == clip.id and room.phase == "casting":
                     room.to_lobby()
             room.changed()
+            return
+        try:
+            await run(fine=True)
+        except Exception as e:  # 沒換成更乾淨的也能玩
+            if alive():
+                print("fine backing failed", repr(e), flush=True)
 
     async def take(self, request):
         room, p = self.player(request)

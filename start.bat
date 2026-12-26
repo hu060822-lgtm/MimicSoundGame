@@ -15,6 +15,6 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-echo [3/3] 啟動遊戲，第一次會再下載約 300MB 的模型...
+echo [3/3] 啟動遊戲，第一次會再下載約 330MB 的模型...
 .venv\Scripts\python -u -m dubgame --share
 pause
