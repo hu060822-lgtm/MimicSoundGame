@@ -12,7 +12,8 @@ BASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
 SENSE = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
 VOICE_ID = "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
 SEPARATOR = "UVR-MDX-NET-Voc_FT.onnx"
-THREADS = int(os.environ.get("MODEL_THREADS", min(4, os.cpu_count() or 1)))
+# 去人聲和讀字幕會同時跑，各拿一半的核心
+THREADS = int(os.environ.get("MODEL_THREADS", max(2, min(8, (os.cpu_count() or 4) // 2))))
 
 FILES = [
     (f"asr-models/{SENSE}.tar.bz2", f"{SENSE}/model.int8.onnx"),
@@ -70,14 +71,7 @@ class Models:
         self.asr = so.OfflineRecognizer.from_sense_voice(
             model=path(f"{SENSE}/model.int8.onnx"), tokens=path(f"{SENSE}/tokens.txt"),
             num_threads=THREADS, use_itn=True, language="auto")
-        vad = so.VadModelConfig()
-        vad.silero_vad.model = path("silero_vad.onnx")
-        vad.silero_vad.threshold = 0.4
-        vad.silero_vad.min_silence_duration = 0.2
-        vad.silero_vad.min_speech_duration = 0.15
-        vad.silero_vad.max_speech_duration = 12
-        vad.sample_rate = 16000
-        self.vad_config = vad
+        self.vad_config, self.vad_sensitive = self._vad(so, path, 0.4), self._vad(so, path, 0.1)
         self.voice_id = so.SpeakerEmbeddingExtractor(
             so.SpeakerEmbeddingExtractorConfig(model=path(VOICE_ID), num_threads=THREADS))
         self.separator = so.OfflineSourceSeparation(so.OfflineSourceSeparationConfig(
@@ -87,6 +81,17 @@ class Models:
             "Global.log_level": "error", "Det.limit_type": "max", "Det.limit_side_len": 960,
              "EngineConfig.onnxruntime.intra_op_num_threads": THREADS})
         self._s2tw, self._s2t, self._t2s = (opencc.OpenCC(x).convert for x in ("s2twp", "s2t", "t2s"))
+
+    @staticmethod
+    def _vad(so, path, threshold):
+        vad = so.VadModelConfig()
+        vad.silero_vad.model = path("silero_vad.onnx")
+        vad.silero_vad.threshold = threshold
+        vad.silero_vad.min_silence_duration = 0.2
+        vad.silero_vad.min_speech_duration = 0.15
+        vad.silero_vad.max_speech_duration = 12
+        vad.sample_rate = 16000
+        return vad
 
     def to_taiwanese(self, text, heard):
         """語音辨識一律輸出簡體，要轉；字幕則只轉整句都是簡體的，免得改壞原本就是繁體的字。"""

@@ -8,6 +8,7 @@
 import re
 import unicodedata
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from pathlib import Path
 
@@ -57,7 +58,7 @@ def find_subtitle_band(ocr, video, size, duration):
     """字幕的特徵：同一個高度、水平置中、內容一直換。招牌和浮水印不會同時符合這三點。"""
     w, h = size
     hits = []
-    step = max(0.8, duration / 45)
+    step = max(0.8, duration / 28)
     total = 0
     for n, (_, img) in enumerate(media.frames(video, 1 / step, w, h)):
         total += 1
@@ -90,7 +91,7 @@ def best_reading(votes):
     return max((t for t, v in votes.items() if bare(t) == bare(top) and v >= n * 0.2), key=len)
 
 
-def read_subtitles(ocr, video, size, band, fps=5):
+def read_subtitles(ocr, video, size, band, fps=3):
     w, h = size
     top, bottom, tall = band
     segs, last_img, last_text = [], None, ""
@@ -127,9 +128,10 @@ def read_subtitles(ocr, video, size, band, fps=5):
 
 # ---------- 語音 ----------
 
-def speech_segments(m, voice16):
+def speech_segments(m, voice16, sensitive=False):
+    """sensitive：還沒去背景音樂時用，寧可多抓也不要漏。"""
     import sherpa_onnx as so
-    vad = so.VoiceActivityDetector(m.vad_config, buffer_size_in_seconds=media.MAX_SECONDS + 10)
+    vad = so.VoiceActivityDetector(m.vad_sensitive if sensitive else m.vad_config, buffer_size_in_seconds=media.MAX_SECONDS + 10)
     for i in range(0, len(voice16) - 511, 512):
         vad.accept_waveform(voice16[i:i + 512])
     vad.flush()
@@ -217,19 +219,46 @@ def embed(m, voice16, line):
     return v / np.linalg.norm(v)
 
 
-def cluster(vectors, count=None, threshold=0.52):
-    """平均連結的階層分群。count 有給就硬分成那麼多群。"""
-    groups = [[i] for i, v in enumerate(vectors) if v is not None]
-    if not groups:
-        return [0] * len(vectors)
-    V = np.array([v if v is not None else np.zeros_like(next(x for x in vectors if x is not None)) for v in vectors])
-    sim = V @ V.T
-    link = lambda a, b: float(np.mean(sim[np.ix_(a, b)]))
+# 這些門檻是用真人情緒語音（ESD，20 人 x 5 種情緒）量出來的。同一個人換個語氣，相似度常掉到 0.3 上下，
+# 不同人則多半低於 0.3，所以門檻不能高。AI 配音的聲線很穩定，同聲線 0.7 以上、不同聲線卻可能到 0.5，另外處理。
+SAME_PERSON = 0.25
+STEADY_VOICE, STEADY_SPLIT = 0.68, 0.6
+
+
+def _merge(sim, items, threshold=None, count=None):
+    """平均連結的階層分群。"""
+    groups = [[i] for i in items]
     while len(groups) > 1:
-        s, i, j = max((link(groups[i], groups[j]), i, j) for i in range(len(groups)) for j in range(i + 1, len(groups)))
-        if count and len(groups) <= count or not count and s < threshold and len(groups) <= MAX_ROLES:
+        s, i, j = max((float(np.mean(sim[np.ix_(groups[i], groups[j])])), i, j)
+                      for i in range(len(groups)) for j in range(i + 1, len(groups)))
+        if len(groups) <= (count or MAX_ROLES) and (count or s < threshold):
             break
         groups[i] += groups.pop(j)
+    return groups
+
+
+def _split_steady(sim, group):
+    """一群裡其實是幾條各自非常穩定的聲線（AI 配音）時才拆開。只出現一次的聲線不算數。"""
+    parts = _merge(sim, group, STEADY_SPLIT)
+    inner = lambda g: (sim[np.ix_(g, g)].sum() - len(g)) / (len(g) * (len(g) - 1))
+    if len(parts) > 1 and all(len(g) > 1 and inner(g) >= STEADY_VOICE for g in parts):
+        return parts
+    return [group]
+
+
+def cluster(vectors, count=None):
+    """聲音像的歸同一群。count 有給就硬分成那麼多群。"""
+    known = [i for i, v in enumerate(vectors) if v is not None]
+    if not known:
+        return [0] * len(vectors)
+    V = np.array([v if v is not None else np.zeros_like(vectors[known[0]]) for v in vectors])
+    sim = V @ V.T
+    if count:
+        groups = _merge(sim, known, count=count)
+    else:
+        groups = [p for g in _merge(sim, known, SAME_PERSON) for p in _split_steady(sim, g)]
+        if len(groups) > MAX_ROLES:
+            groups = _merge(sim, known, SAME_PERSON)
     groups.sort(key=min)
     label = {i: g for g, items in enumerate(groups) for i in items}
     out, prev = [], 0
@@ -250,14 +279,20 @@ def assign_roles(lines, count=None):
 
 # ---------- 主流程 ----------
 
-def isolate_voice(m, pcm, chunk=4, fade=0.5):
-    """分段處理，記憶體才壓得在 3GB 左右（一次給 12 秒會用到 8GB）；段落之間交叉淡化。"""
+def isolate_voice(m, pcm, speech=None, chunk=5.2, fade=0.25):
+    """分段拿出人聲。模型一次固定處理 5.7 秒，切成剛好的長度最省時間，記憶體也壓得住。
+
+    speech 有給時，附近沒人說話的段落直接當作沒有人聲。
+    """
     sr, total = media.SR, pcm.shape[1]
     out, weight = np.zeros_like(pcm), np.zeros(total, "f4")
     for a in range(0, total, int(chunk * sr)):
         a0, b0 = max(0, a - int(fade * sr)), min(total, a + int((chunk + fade) * sr))
         piece = pcm[:, a0:b0]
-        if np.abs(piece).max() > 1e-4:
+        quiet = np.abs(piece).max() <= 1e-4 or speech is not None and not any(overlap(x - 0.5, y + 0.5, a0 / sr, b0 / sr) for x, y in speech)
+        if quiet:
+            piece = np.zeros_like(piece)
+        else:
             raw = np.asarray(m.separator.process(sample_rate=sr, samples=np.ascontiguousarray(piece)).stems[0].data, "f4")
             piece = np.zeros_like(piece)
             n = min(raw.shape[1], piece.shape[1])
@@ -275,6 +310,14 @@ def isolate_voice(m, pcm, chunk=4, fade=0.5):
     return out / weight
 
 
+def subtitles(m, video, w, h, duration):
+    def size(long_side):
+        k = long_side / max(w, h)
+        return int(w * k) // 2 * 2, int(h * k) // 2 * 2
+    band = find_subtitle_band(m.ocr, video, size(640), duration)
+    return read_subtitles(m.ocr, video, size(960), band) if band else []
+
+
 def analyze(src: Path, out: Path, progress=lambda text, ratio: None, start=0.0, length=None):
     start, length = media.pick_range(media.probe(src), start, length)
     progress("轉檔", 0.03)
@@ -285,23 +328,19 @@ def analyze(src: Path, out: Path, progress=lambda text, ratio: None, start=0.0, 
     progress("載入辨識模型", 0.15)
     m = Models.get()
 
-    progress("把人聲和背景音分開", 0.2)
-    vocals = isolate_voice(m, pcm)
-    media.write_mp3(pcm - vocals, out / "backing.mp3")
-    voice16 = media.resample_mono_16k(vocals)
-
-    progress("聽每一句台詞", 0.45)
-    speech = speech_segments(m, voice16)
-    heard = [p for a, b in speech for p in transcribe(m, voice16, a, b)]
-
-    progress("尋找畫面上的字幕", 0.55)
-    scale = 960 / max(w, h)
-    size = (int(w * scale) // 2 * 2, int(h * scale) // 2 * 2)
-    band = find_subtitle_band(m.ocr, out / "video.mp4", size, duration)
-    subs = []
-    if band:
-        progress("讀取字幕", 0.7)
-        subs = read_subtitles(m.ocr, out / "video.mp4", size, band)
+    # 讀字幕和去人聲互不相干，同時做
+    with ThreadPoolExecutor(1) as side:
+        reading = side.submit(subtitles, m, out / "video.mp4", w, h, duration)
+        progress("把人聲和背景音分開", 0.2)
+        maybe = speech_segments(m, media.resample_mono_16k(pcm), sensitive=True)
+        vocals = isolate_voice(m, pcm, maybe)
+        media.write_mp3(pcm - vocals, out / "backing.mp3")
+        voice16 = media.resample_mono_16k(vocals)
+        progress("聽每一句台詞", 0.7)
+        speech = speech_segments(m, voice16)
+        heard = [p for a, b in speech for p in transcribe(m, voice16, a, b)]
+        progress("讀取字幕", 0.85)
+        subs = reading.result()
 
     progress("分配角色", 0.95)
     lines = build_lines(subs, speech, heard)

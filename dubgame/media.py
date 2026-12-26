@@ -52,6 +52,7 @@ def describe(path):
     t = re.search(r"Duration: (\d+):(\d+):([\d.]+)", text)
     size = re.search(r"Stream #.*Video:.*?[ ,](\d{2,5})x(\d{2,5})", text)
     return {"duration": int(t[1]) * 3600 + int(t[2]) * 60 + float(t[3]) if t else 0,
+            "plays_anywhere": bool(re.search(r"Video: h264.*yuv420p", text)) and "rotation" not in text and not re.search(r"\[SAR (?!1:1)", text),
             "size": (int(size[1]), int(size[2])) if size else None, "audio": bool(re.search(r"Stream #.*Audio:", text))}
 
 
@@ -73,9 +74,16 @@ def pick_range(duration, start, length):
 
 def normalize(src, dst: Path, start=0.0, length=MAX_SECONDS):
     """轉成每支手機都能播的 H.264，不含聲音。"""
+    d = describe(src)
+    if d["plays_anywhere"] and start == 0 and length >= d["duration"] - 0.1 and max(d["size"]) <= 1920:
+        try:  # 本來就到處能播，換個外殼就好，省下轉檔時間
+            _run(FF + ["-i", str(src), "-map", "0:v:0", "-an", "-c", "copy", "-movflags", "+faststart", str(dst)])
+            return *d["size"], round(describe(dst)["duration"], 2)
+        except MediaError:
+            pass
     vf = "scale='if(gt(iw,ih),min(1280,iw),min(720,iw))':-2,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,fps=30"
     _run(FF + ["-ss", str(start), "-i", str(src), "-map", "0:v:0", "-an", "-t", str(length), "-vf", vf, "-c:v", "libx264",
-               "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p", "-g", "30", "-movflags", "+faststart", str(dst)])
+               "-preset", "superfast", "-crf", "24", "-pix_fmt", "yuv420p", "-g", "30", "-movflags", "+faststart", str(dst)])
     d = describe(dst)
     return *d["size"], round(d["duration"], 2)
 
