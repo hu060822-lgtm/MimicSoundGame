@@ -35,7 +35,7 @@ def job_warm():
     Models.get()
 
 
-def job_analyze(src, out, vid, start, length):
+def job_analyze(src, out, vid, start, length, people):
     from .analyze import analyze
     src, out = Path(src), Path(out)
     title = None
@@ -49,7 +49,7 @@ def job_analyze(src, out, vid, start, length):
         if vid:
             progress("從 YouTube 下載", 0.01)
             title = youtube.fetch(vid, src)
-        return title, analyze(src, out, progress, start, length)
+        return title, analyze(src, out, progress, start, length, people)
     finally:
         src.unlink(missing_ok=True)
 
@@ -173,7 +173,8 @@ class Server:
             raise web.HTTPBadRequest(text="開始時間看不懂。")
         if not (0 <= start < 1e6 and 1 <= length < 1e6):
             raise web.HTTPBadRequest(text="開始時間或長度不對。")
-        return start, length
+        people = str(q.get("people") or "")
+        return start, length, int(people) if people in ("1", "2", "3", "4", "5", "6") else None
 
     async def receive(self, request, dst, limit):
         size = 0
@@ -191,7 +192,7 @@ class Server:
 
     async def import_file(self, request):
         room, p = self.player(request)
-        start, length = self.range(request.query)
+        start, length, people = self.range(request.query)
         clip = self.new_clip(room, p, Path(request.query.get("name", "")).stem or "沒有名字的影片")
         src = clip.folder / "source"
         try:
@@ -199,7 +200,7 @@ class Server:
         except BaseException:
             shutil.rmtree(clip.folder, ignore_errors=True)
             raise
-        self.begin(room, clip, src, None, start, length)
+        self.begin(room, clip, src, None, start, length, people)
         return web.json_response({"id": clip.id})
 
     async def import_link(self, request):
@@ -209,12 +210,12 @@ class Server:
             vid, at = youtube.parse(str(body.get("url", ""))[:500])
         except media.MediaError as e:
             raise web.HTTPBadRequest(text=str(e))
-        start, length = self.range(body)
+        start, length, people = self.range(body)
         clip = self.new_clip(room, p, "YouTube 影片")
-        self.begin(room, clip, clip.folder / "source.mkv", vid, start or at, length)
+        self.begin(room, clip, clip.folder / "source.mkv", vid, start or at, length, people)
         return web.json_response({"id": clip.id})
 
-    def begin(self, room, clip, src, vid, start, length):
+    def begin(self, room, clip, src, vid, start, length, people):
         room.clips[clip.id] = clip
         room.changed()
 
@@ -230,7 +231,7 @@ class Server:
         async def run():
             self.spawn(watch())
             try:
-                title, data = await self.heavy(job_analyze, str(src), str(clip.folder), vid, start, length)
+                title, data = await self.heavy(job_analyze, str(src), str(clip.folder), vid, start, length, people)
                 if title:
                     clip.title = title[:40]
                 clip.load(data)

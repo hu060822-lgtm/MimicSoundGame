@@ -126,46 +126,96 @@ def best_reading(votes):
     return max((t for t, v in votes.items() if bare(t) == bare(top) and v >= n * 0.2), key=len)
 
 
-def read_subtitles(ocr, video, size, band, speech, start=0.0, length=media.MAX_SECONDS, fps=3):
-    w, h = size
-    top, bottom, tall = band
-    images = [img for _, img in media.frames(video, fps, w, h, (top, bottom), start, length)]
-    wanted = lambda x0, x1, y0, y1, *_: abs((x0 + x1) / 2 / w - 0.5) < 0.12 and 0.6 < (y1 - y0) / h / tall < 1.6
-
-    def read(numbers):
-        out = []
-        for rows in read_text(ocr, [images[n] for n in numbers], wanted):
-            rows.sort(key=lambda b: (round((b[4] + b[5]) / 2 / (tall * h * 0.7)), b[2]))
-            out.append((" ".join(b[0] for b in rows), float(np.mean([b[1] for b in rows])) if rows else 0))
-        return out
-
-    def same(a, b, x, y):
-        if bare(x[0]) and bare(y[0]):
-            return similar(x[0], y[0]) > 0.55
-        # 兩頭都沒字幕，中間又有人說話，就可能藏著一句很短的字幕
-        return not bare(x[0]) and not bare(y[0]) and not any(overlap(p, q, a / fps, b / fps) for p, q in speech)
-
-    known, source = fill_readings(len(images), read, same)
-    segs = []
-    for n, src in enumerate(source):
-        t, (text, score) = n / fps, known[src]
-        if not bare(text):
-            continue
-        cur = next((s for s in reversed(segs[-2:]) if t - s["last"] < 2.6 / fps and similar(s["texts"][-1][0], text) > 0.55), None)
-        if cur:
-            cur["last"] = t
-            cur["texts"].append((text, score))
+def subtitle_rows(boxes, w, h, tall):
+    """一張畫面裡的每一行字幕：[(文字, 信心, 高度中心)]，由上到下。不要求置中，搞笑字幕常常放歪。"""
+    size = lambda b: (b[5] - b[4]) / h / tall
+    mid = lambda b: (b[4] + b[5]) / 2 / h
+    rows = []
+    for b in sorted((b for b in boxes if 0.6 < size(b) < 1.6), key=mid):
+        if rows and mid(b) - mid(rows[-1][0]) < tall * 0.5:
+            rows[-1].append(b)
         else:
-            segs.append({"first": t, "last": t, "texts": [(text, score)]})
+            rows.append([b])
+    for b in boxes:  # 同一行裡特別放大的字
+        if 1.6 <= size(b) < 3.4:
+            near = [r for r in rows if b[4] / h < mid(r[0]) < b[5] / h]
+            if near:
+                near[-1].append(b)
+    out = []
+    for r in rows:
+        y = mid(r[0])
+        r.sort(key=lambda b: b[2])
+        out.append((" ".join(b[0] for b in r), float(np.mean([b[1] for b in r])), y))
+    return out
+
+
+def drop_scenery(readings, w, fps):
+    """拿掉畫面裡的招牌、名牌。偏離中央的字要停在原地、而且只出現過一次，才算字幕。readings 是 {第幾張: 框}。"""
+    centre = lambda b: (b[2] + b[3]) / 2 / w
+    alike = lambda a, b: bare(a) == bare(b) or SequenceMatcher(None, bare(a), bare(b)).ratio() >= 0.5
+    side = [(n, b) for n, boxes in readings.items() for b in boxes if abs(centre(b) - 0.5) >= 0.12]
+    fake = set()
+    for n, b in side:
+        seen = sorted((k, centre(o)) for k, o in side if alike(o[0], b[0]))
+        moved = max(x for _, x in seen) - min(x for _, x in seen) > 0.05
+        again = any(q[0] - p[0] > 1.5 * fps for p, q in zip(seen, seen[1:]))
+        if len(seen) < 2 or moved or again:
+            fake.add((n, b))
+    return {n: [b for b in boxes if (n, b) not in fake] for n, boxes in readings.items()}
+
+
+def same_rows(x, y):
+    return len(x) == len(y) and all(similar(a[0], b[0]) > 0.55 for a, b in zip(x, y))
+
+
+def track_rows(readings, fps, tall):
+    """把每張畫面的字幕行串成一句一句。同時出現又同時消失的兩行是同一句，不同時的就是兩個人在講。"""
+    segs = []
+    for n, rows in enumerate(readings):
+        t = n / fps
+        for text, score, y in rows:
+            cur = next((s for s in reversed(segs) if 0 < t - s["last"] < 2.6 / fps and abs(s["y"] - y) < tall * 0.5
+                        and similar(s["texts"][-1][0], text) > 0.55), None)
+            if cur:
+                cur["last"] = t
+                cur["texts"].append((text, score))
+            else:
+                segs.append({"first": t, "last": t, "y": y, "texts": [(text, score)]})
     out = []
     for s in segs:
-        if len(s["texts"]) < 2:
+        # 只閃一下的多半是誤認；一直掛在同個地方的是浮水印
+        if len(s["texts"]) < 2 or (len(readings) / fps > 12 and s["last"] - s["first"] > 0.4 * len(readings) / fps):
             continue
         votes = Counter()
         for text, score in s["texts"]:
             votes[text] += score
-        out.append({"start": max(0, s["first"] - 0.5 / fps), "end": s["last"] + 0.5 / fps, "text": best_reading(votes)})
-    return out
+        line = {"start": max(0, s["first"] - 0.5 / fps), "end": s["last"] + 0.5 / fps, "text": best_reading(votes), "y": s["y"]}
+        twin = next((o for o in out if abs(o["start"] - line["start"]) < 1.2 / fps and abs(o["end"] - line["end"]) < 1.2 / fps), None)
+        if twin:
+            twin["text"] = " ".join(x["text"] for x in sorted((dict(twin), line), key=lambda x: x["y"]))
+        else:
+            out.append(line)
+    out.sort(key=lambda s: s["start"])
+    return [{k: s[k] for k in ("start", "end", "text")} for s in out]
+
+
+def read_subtitles(ocr, video, size, band, speech, start=0.0, length=media.MAX_SECONDS, fps=3):
+    w, h = size
+    top, bottom, tall = band
+    images = [img for _, img in media.frames(video, fps, w, h, (top, bottom), start, length)]
+    wanted = lambda x0, x1, y0, y1, *_: 0.6 < (y1 - y0) / h / tall < 3.4
+
+    def read(numbers):
+        return read_text(ocr, [images[n] for n in numbers], wanted)
+
+    def same(a, b, x, y):
+        x, y = subtitle_rows(x, w, h, tall), subtitle_rows(y, w, h, tall)
+        # 兩頭都沒字幕，中間又有人說話，就可能藏著一句很短的字幕
+        return same_rows(x, y) if x or y else not any(overlap(p, q, a / fps, b / fps) for p, q in speech)
+
+    known, source = fill_readings(len(images), read, same)
+    rows = {n: subtitle_rows(boxes, w, h, tall) for n, boxes in drop_scenery(known, w, fps).items()}
+    return track_rows([rows[n] for n in source], fps, tall)
 
 
 # ---------- 語音 ----------
@@ -237,7 +287,9 @@ def build_lines(subs, speech, heard):
         lines.append(line)
     for h in heard:
         covered = sum(overlap(h["start"], h["end"], s["start"] - 0.2, s["end"] + 0.2) for s in subs)
-        if covered < 0.4 * (h["end"] - h["start"]):
+        length = h["end"] - h["start"]
+        # 有字幕的影片裡，很長卻只聽出幾個字的，多半是音效或配樂
+        if covered < 0.3 * length and not (subs and length > 3 and len(bare(h["text"])) < 1.5 * length):
             lines.append(dict(h, source="speech"))
     lines.sort(key=lambda l: l["start"])
     for a, b in zip(lines, lines[1:]):
@@ -254,24 +306,55 @@ def embed(m, voice16, line):
     if len(x) < 4000 or np.sqrt(np.mean(x ** 2)) < 0.003:
         return None
     x = np.tile(x, int(np.ceil(16000 * 1.5 / len(x))))  # 太短的句子聲紋不穩，重複到 1.5 秒
-    s = m.voice_id.create_stream()
-    s.accept_waveform(16000, x)
-    s.input_finished()
-    v = np.array(m.voice_id.compute(s))
-    return v / np.linalg.norm(v)
+    parts = []
+    for model in m.voice_ids:  # 兩個模型各有看走眼的時候，合起來比任何一個都準
+        s = model.create_stream()
+        s.accept_waveform(16000, x)
+        s.input_finished()
+        v = np.array(model.compute(s))
+        parts.append(v / np.linalg.norm(v) / len(m.voice_ids) ** 0.5)
+    return np.concatenate(parts)
 
 
-# 這些門檻是用真人情緒語音（ESD，20 人 x 5 種情緒）量出來的。同一個人換個語氣，相似度常掉到 0.3 上下，
-# 不同人則多半低於 0.3，所以門檻不能高。AI 配音的聲線很穩定，同聲線 0.7 以上、不同聲線卻可能到 0.5，另外處理。
-SAME_PERSON = 0.25
-STEADY_VOICE, STEADY_SPLIT = 0.68, 0.6
+def find_cuts(video, start=0.0, length=media.MAX_SECONDS, fps=10):
+    """鏡頭切換的時間點。"""
+    small = [img.astype("i2") for _, img in media.frames(video, fps, 48, 36, start=start, length=length)]
+    return [(i + 1) / fps for i, (a, b) in enumerate(zip(small, small[1:])) if np.abs(a - b).mean() > 18]
 
 
-def _merge(sim, items, threshold=None, count=None):
-    """平均連結的階層分群。"""
+SAME_SHOT = 0.2
+
+
+def add_shots(vectors, lines, cuts):
+    """同一個鏡頭裡的台詞比較可能是同一個人講的，給一點加分。
+    作法是在聲紋後面多接幾格，同鏡頭的句子在同一格有值，算相似度時自然會加上去。
+    一個鏡頭佔的句數越多，加分越少：整支影片一鏡到底時就完全不看鏡頭。"""
+    shots = [sum(c <= (l["start"] + l["end"]) / 2 for c in cuts) for l in lines]
+    count = Counter(shots)
+    shared = [s for s in count if count[s] > 1]
+    out = []
+    for v, shot in zip(vectors, shots):
+        extra = np.zeros(len(shared))
+        if shot in shared:
+            extra[shared.index(shot)] = (SAME_SHOT * (1 - count[shot] / len(lines))) ** 0.5
+        out.append(None if v is None else np.concatenate([v, extra]))
+    return out
+
+
+# 這些門檻是用真人情緒語音（ESD，20 人 x 5 種情緒，切成 0.6 到 3 秒再疊上配樂）量出來的。
+# 同一個人換個語氣，相似度常掉到 0.3 以下，所以門檻不能高，否則一個人會被拆成好幾個角色。
+# AI 配音的聲線很穩定，不同聲線卻可能很像，另外處理。
+SAME_PERSON = 0.21
+STEADY_VOICE, STEADY_SPLIT = 0.6, 0.5
+
+
+def _merge(sim, items, threshold=None, count=None, weight=None):
+    """平均連結的階層分群。長的句子聲紋比較可靠，weight 讓它說話更有份量。"""
+    w = np.ones(len(sim)) if weight is None else weight
+    near = lambda a, b: float(w[a] @ sim[np.ix_(a, b)] @ w[b] / (w[a].sum() * w[b].sum()))
     groups = [[i] for i in items]
     while len(groups) > 1:
-        s, i, j = max((float(np.mean(sim[np.ix_(groups[i], groups[j])])), i, j)
+        s, i, j = max((near(groups[i], groups[j]), i, j)
                       for i in range(len(groups)) for j in range(i + 1, len(groups)))
         if len(groups) <= (count or MAX_ROLES) and (count or s < threshold):
             break
@@ -282,25 +365,27 @@ def _merge(sim, items, threshold=None, count=None):
 def _split_steady(sim, group):
     """一群裡其實是幾條各自非常穩定的聲線（AI 配音）時才拆開。只出現一次的聲線不算數。"""
     parts = _merge(sim, group, STEADY_SPLIT)
-    inner = lambda g: (sim[np.ix_(g, g)].sum() - len(g)) / (len(g) * (len(g) - 1))
+    inner = lambda g: (sim[np.ix_(g, g)].sum() - sim[g, g].sum()) / (len(g) * (len(g) - 1))
     if len(parts) > 1 and all(len(g) > 1 and inner(g) >= STEADY_VOICE for g in parts):
         return parts
     return [group]
 
 
-def cluster(vectors, count=None):
-    """聲音像的歸同一群。count 有給就硬分成那麼多群。"""
+def cluster(vectors, count=None, seconds=None):
+    """聲音像的歸同一群。count 有給就硬分成那麼多群，seconds 是每句的長度。"""
     known = [i for i, v in enumerate(vectors) if v is not None]
     if not known:
         return [0] * len(vectors)
     V = np.array([v if v is not None else np.zeros_like(vectors[known[0]]) for v in vectors])
     sim = V @ V.T
+    weight = np.clip(np.ones(len(V)) if seconds is None else np.array(seconds, float), 0.3, 2.5) ** 0.5
     if count:
-        groups = _merge(sim, known, count=count)
+        groups = _merge(sim, known, count=count, weight=weight)
     else:
-        groups = [p for g in _merge(sim, known, SAME_PERSON) for p in _split_steady(sim, g)]
+        whole = _merge(sim, known, SAME_PERSON, weight=weight)
+        groups = [p for g in whole for p in _split_steady(sim, g)]
         if len(groups) > MAX_ROLES:
-            groups = _merge(sim, known, SAME_PERSON)
+            groups = whole
     groups.sort(key=min)
     label = {i: g for g, items in enumerate(groups) for i in items}
     out, prev = [], 0
@@ -313,7 +398,7 @@ def cluster(vectors, count=None):
 def assign_roles(lines, count=None):
     """依聲紋把台詞分給角色，直接改寫 lines，回傳角色清單。"""
     vecs = [np.array(l["voice"]) if l.get("voice") is not None else None for l in lines]
-    labels = cluster(vecs, count)
+    labels = cluster(vecs, count, [l["end"] - l["start"] for l in lines])
     for l, g in zip(lines, labels):
         l["role"] = f"r{g + 1}"
     return [{"id": f"r{i + 1}", "name": f"角色{'一二三四五六七八'[i]}", "color": COLORS[i]} for i in range(max(labels, default=0) + 1)]
@@ -392,12 +477,12 @@ def subtitles(m, video, w, h, duration, speech, start=0.0):
     return read_subtitles(m.ocr, video, size(960), band, speech, start, duration) if band else []
 
 
-def analyze(src: Path, out: Path, progress=lambda text, ratio: None, start=0.0, length=None):
+def analyze(src: Path, out: Path, progress=lambda text, ratio: None, start=0.0, length=None, people=None):
     info = media.describe(src)
     start, length = media.pick_range(media.probe(src), start, length)
     progress("聽每一句台詞", 0.1)
     m = Models.get()
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(4) as pool:
         # 轉檔、聽台詞、讀字幕互不相干，同時進行。字幕直接讀原檔，不等轉檔
         video = pool.submit(media.normalize, src, out / "video.mp4", start, length)
         pcm = media.read_audio(src, length, start)
@@ -405,6 +490,7 @@ def analyze(src: Path, out: Path, progress=lambda text, ratio: None, start=0.0, 
                   pool.submit(np.save, out / "original.npy", pcm)]
         voice16 = media.resample_mono_16k(pcm)
         speech = speech_segments(m, voice16)
+        cuts = pool.submit(find_cuts, src, start, length)
         subs = pool.submit(subtitles, m, src, *media.output_size(info["size"]), length, speech, start)
         # 直接聽原音：實測配樂蓋過人聲時也比先去背景再聽更準，還不用等
         heard = [p for a, b in speech for p in transcribe(m, voice16, a, b)]
@@ -422,8 +508,8 @@ def analyze(src: Path, out: Path, progress=lambda text, ratio: None, start=0.0, 
     for l in lines:
         l["text"] = m.to_taiwanese(l["text"], heard=l["source"] == "speech")
         l["start"], l["end"] = round(l["start"], 2), round(min(l["end"], duration), 2)
-        v = embed(m, voice16, l)
+    for l, v in zip(lines, add_shots([embed(m, voice16, l) for l in lines], lines, cuts.result())):
         l["voice"] = None if v is None else [round(float(x), 4) for x in v]
-    roles = assign_roles(lines)
+    roles = assign_roles(lines, people)
     return {"duration": duration, "width": w, "height": h, "lines": lines, "roles": roles,
             "subtitles": bool(subs)}

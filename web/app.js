@@ -143,11 +143,12 @@ function stage(mine, curtained) {
 let importOpen = false;
 function importer() {
   const start = h('input', { id: 'from', inputmode: 'numeric', placeholder: '0:00', autocomplete: 'off' }), len = h('input', { id: 'len', type: 'number', min: '3', max: '90', value: '60', inputmode: 'numeric' });
+  const people = h('select', { id: 'people' }, h('option', { value: '' }, '讓遊戲自己猜'), [1, 2, 3, 4, 5, 6].map((n) => h('option', { value: n }, `${n} 個人`)));
   const url = h('input', { id: 'yt', type: 'url', inputmode: 'url', autocomplete: 'off' }), prog = h('div', { class: 'upload', hidden: true });
   const range = () => {
     const p = start.value.trim().split(':').map(Number);
     if (p.some((x) => !(x >= 0))) throw new Error('開始時間請寫成 1:23 或秒數。');
-    return { start: p.reduce((a, b) => a * 60 + b, 0), length: Math.min(90, Math.max(3, +len.value || 60)) };
+    return { start: p.reduce((a, b) => a * 60 + b, 0), length: Math.min(90, Math.max(3, +len.value || 60)), people: people.value };
   };
   const file = h('input', { type: 'file', accept: 'video/*', id: 'file', class: 'sr', onchange: () => {
     const f = file.files[0]; file.value = '';
@@ -165,6 +166,7 @@ function importer() {
   const link = async (e) => { e.preventDefault(); if (!url.value.trim()) { toast('先貼上 YouTube 連結。'); return url.focus(); }
     try { await api(`/${S.code}/import-link`, { body: JSON.stringify({ url: url.value, ...range() }), headers: { 'Content-Type': 'application/json' } }); url.value = ''; } catch (x) { toast(x.message); } };
   return h('section', { class: 'importer' },
+    h('div', { class: 'field people' }, h('label', { for: 'people' }, '影片裡有幾個人講話？選了會分得更準'), people),
     file, h('label', { for: 'file', class: 'button primary big', tabindex: '0', role: 'button', onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); file.click(); } } }, '從手機或電腦選影片'), prog,
     h('form', { onsubmit: link }, h('label', { for: 'yt' }, 'YouTube 或 Shorts 連結'), h('div', { class: 'row' }, url, h('button', {}, '匯入連結'))),
     h('details', { open: importOpen, ontoggle: (e) => { importOpen = e.target.open; } }, h('summary', {}, '只取影片的其中一段'),

@@ -18,7 +18,7 @@
 - Mac／Linux：執行 `./start.sh`
 - Docker：`docker build -t dub . && docker run -p 8000:8000 dub`
 
-第一次會安裝套件並下載約 330MB 的辨識模型。`start.bat` 和 `start.sh` 接著會印出一個 `https://….trycloudflare.com` 網址，傳給朋友就能用手機加入。
+第一次會安裝套件並下載約 360MB 的辨識模型。`start.bat` 和 `start.sh` 接著會印出一個 `https://….trycloudflare.com` 網址，傳給朋友就能用手機加入。
 
 - 拿到網址的人都能連進來，只傳給要一起玩的人。
 - 每次重開網址都會換，關掉視窗就停止對外開放。
@@ -35,7 +35,7 @@
 | 拿掉人聲 | 先用 UVR MDX-NET 9482 快速做一份，幾秒就能開錄；再用較慢的 Voc_FT 在背景換成更乾淨的 |
 | 讀畫面字幕 | RapidOCR，先找出「位置固定、置中、內容一直換」的那一條，再找出每句換掉的那一刻 |
 | 聽台詞 | Silero VAD 與 SenseVoice（中、粵、英、日、韓），補上沒有字幕的地方 |
-| 分角色 | 3D-Speaker 聲紋，聲音像的歸同一個角色 |
+| 分角色 | 兩個聲紋模型（3D-Speaker CAM++ 與 WeSpeaker ResNet34）一起判斷，同一個鏡頭裡的台詞會加一點分；也可以在匯入時指定人數 |
 
 全部在伺服器本機執行，不會把影片送到外部服務。房間沒人 30 分鐘後，影片和錄音就會刪除。
 

@@ -1,4 +1,4 @@
-"""下載並載入辨識模型。第一次啟動會下載約 330MB，之後重複使用。"""
+"""下載並載入辨識模型。第一次啟動會下載約 360MB，之後重複使用。"""
 import os
 import shutil
 import tarfile
@@ -15,7 +15,7 @@ from .separate import Separator, openvino
 MODEL_DIR = Path(os.environ.get("MODEL_DIR", Path(__file__).resolve().parent.parent / "models"))
 BASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
 SENSE = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
-VOICE_ID = "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+VOICE_IDS = ["3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx", "wespeaker_en_voxceleb_resnet34_LM.onnx"]
 QUICK_SEPARATOR, FINE_SEPARATOR = "UVR_MDXNET_9482.onnx", "UVR-MDX-NET-Voc_FT.onnx"
 # 核心多的電腦只用實體核心，超執行緒對這些模型沒有幫助
 _CORES = os.cpu_count() or 4
@@ -25,7 +25,7 @@ FILES = [
     (f"asr-models/{SENSE}.tar.bz2", f"{SENSE}/model.int8.onnx"),
     ("asr-models/silero_vad.onnx", "silero_vad.onnx"),
     # 上游的 release 名稱就是拼成 recongition
-    (f"speaker-recongition-models/{VOICE_ID}", VOICE_ID),
+    *((f"speaker-recongition-models/{v}", v) for v in VOICE_IDS),
     (f"source-separation-models/{QUICK_SEPARATOR}", QUICK_SEPARATOR),
     (f"source-separation-models/{FINE_SEPARATOR}", FINE_SEPARATOR),
 ]
@@ -80,8 +80,8 @@ class Models:
             model=path(f"{SENSE}/model.int8.onnx"), tokens=path(f"{SENSE}/tokens.txt"),
             num_threads=THREADS, use_itn=True, language="auto")
         self.vad_config, self.vad_sensitive = self._vad(so, path, 0.4), self._vad(so, path, 0.1)
-        self.voice_id = so.SpeakerEmbeddingExtractor(
-            so.SpeakerEmbeddingExtractorConfig(model=path(VOICE_ID), num_threads=THREADS))
+        self.voice_ids = [so.SpeakerEmbeddingExtractor(so.SpeakerEmbeddingExtractorConfig(model=path(v), num_threads=THREADS))
+                          for v in VOICE_IDS]
         self.quick_separator = Separator(path(QUICK_SEPARATOR), 2048, 6144, THREADS)
         self._fine_path = path(FINE_SEPARATOR)
         engine = EngineType.OPENVINO if openvino() else EngineType.ONNXRUNTIME

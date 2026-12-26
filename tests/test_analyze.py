@@ -87,3 +87,41 @@ def test_separator_rebuilds_sound(monkeypatch):
     t = np.arange(200000) / 44100
     x = np.stack([np.sin(2 * np.pi * 440 * t), np.sin(2 * np.pi * 900 * t)]).astype("f4") * 0.3
     assert np.abs(s.voice(x) - x)[:, 6000:-6000].max() < 1e-2
+
+
+def test_overlapping_subtitles_from_two_people_stay_apart():
+    from dubgame.analyze import track_rows
+    a, b = ("有用嗎", 1.0, 0.92), ("閉嘴啦", 1.0, 0.81)
+    lines = track_rows([[a], [a], [b, a], [b, a], [b], [b], [], []], 3, 0.12)
+    assert [l["text"] for l in lines] == ["有用嗎", "閉嘴啦"]
+
+
+def test_two_row_subtitle_is_one_line():
+    from dubgame.analyze import track_rows
+    a, b = ("今天天氣真好", 1.0, 0.81), ("我們去海邊", 1.0, 0.92)
+    lines = track_rows([[], [a, b], [a, b], [a, b], []], 3, 0.12)
+    assert [l["text"] for l in lines] == ["今天天氣真好 我們去海邊"]
+
+
+def test_watermark_is_not_a_line():
+    from dubgame.analyze import track_rows
+    mark = ("某某頻道", 1.0, 0.95)
+    assert track_rows([[mark]] * 60, 3, 0.1) == []
+
+
+def test_shots_help_only_when_the_video_cuts():
+    from dubgame.analyze import add_shots
+    lines = [{"start": i, "end": i + 1} for i in range(4)]
+    v = [np.eye(4)[i] for i in range(4)]
+    one = np.array(add_shots(v, lines, []))
+    assert np.allclose(one @ one.T, np.eye(4))
+    two = np.array(add_shots(v, lines, [2]))
+    assert (two @ two.T)[0, 1] > 0 and (two @ two.T)[1, 2] == 0
+
+
+def test_scenery_is_dropped_but_off_centre_subtitles_stay():
+    from dubgame.analyze import drop_scenery
+    box = lambda text, x: (text, 1.0, x - 50, x + 50, 0, 20)
+    sign, line = [box("鮮奶", 200), box("鮮奶", 330)], box("快死回去讀書", 300)
+    got = drop_scenery({0: [sign[0]], 3: [sign[1], line], 6: [line], 9: []}, 960, 3)
+    assert got == {0: [], 3: [line], 6: [line], 9: []}
