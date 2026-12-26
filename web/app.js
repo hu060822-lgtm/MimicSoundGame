@@ -34,7 +34,7 @@ async function api(path, options = {}) {
 
 // ---------- 首頁 ----------
 
-const SAMPLE = { duration: 16, roles: [{ id: 'a', name: '你', color: '#ffd02e' }, { id: 'b', name: '朋友', color: '#4fd8ee' }, { id: 'c', name: '另一個朋友', color: '#f65aa0' }], lines: [
+const SAMPLE = { duration: 16, roles: [{ id: 'a', name: '你', color: '#d9a640' }, { id: 'b', name: '朋友', color: '#7fa8dc' }, { id: 'c', name: '另一個朋友', color: '#d4566a' }], lines: [
   { role: 'a', start: 0.6, end: 3, text: '丟一段影片進來' }, { role: 'b', start: 3.4, end: 6, text: '遊戲會把人聲拿掉' }, { role: 'c', start: 6.4, end: 9, text: '一人搶一個角色' },
   { role: 'a', start: 9.4, end: 12.2, text: '誰也聽不到誰，一起錄' }, { role: 'b', start: 12.6, end: 15.2, text: '然後全房間公開處刑' }] };
 
@@ -48,7 +48,7 @@ function home(prefill = '') {
   const create = async () => { if (!named()) return; try { connect((await api('')).code); } catch (x) { toast(x.message); } };
   const demo = band(SAMPLE);
   app.replaceChildren(h('main', { class: 'home' },
-    h('div', { class: 'bars' }, h('h1', {}, '亂配')), demo,
+    h('img', { class: 'light', src: '/static/ornament/rose.svg', alt: '' }), h('div', { class: 'window' }, h('img', { src: '/static/ornament/rose.svg', alt: '' }), h('h1', {}, '亂配')), demo,
     h('form', { class: 'home-form', onsubmit: enter },
       h('div', { class: 'field' }, h('label', { for: 'name' }, '你的名字'), name),
       prefill ? null : h('button', { type: 'button', class: 'primary big', onclick: create }, '開一個房間'),
@@ -114,12 +114,13 @@ function render() {
 }
 
 // 影片＋字幕帶。所有階段共用
-function stage(mine) {
+const ornaments = () => ['tl', 'tr', 'bl', 'br', 'crest'].map((c) => h('i', { class: `orn ${c}`, 'aria-hidden': 'true' }));
+function stage(mine, curtained) {
   const c = clip();
   const video = h('video', { playsinline: true, muted: true, preload: 'auto', src: media(c, 'video.mp4'), poster: media(c, 'poster.jpg') });
-  const strip = band(c, mine), count = h('div', { class: 'count' }), tag = h('div', { class: 'osd' }), fly = h('div', { class: 'fly' });
-  const screen = h('div', { class: 'screen', style: { 'aspect-ratio': `${c.width}/${c.height}`, '--ar': c.width / c.height } }, video, tag, count, fly);
-  const el = h('section', { class: 'stage' }, screen, strip);
+  const strip = band(c, mine), count = h('div', { class: 'count' }), tag = h('div', { class: 'osd' }), fly = h('div', { class: 'fly' }), curtain = curtained && h('div', { class: 'curtain', 'aria-hidden': 'true' }, h('i'), h('i'));
+  const screen = h('div', { class: 'screen', style: { 'aspect-ratio': `${c.width}/${c.height}` } }, video, curtain, tag, count, fly);
+  const el = h('section', { class: 'stage' }, h('div', { class: 'frame', style: { '--ar': c.width / c.height } }, screen, ornaments()), strip);
   let running;
   const st = {
     el, video, tag, screen,
@@ -129,7 +130,7 @@ function stage(mine) {
       const loaded = await Promise.all(sounds).catch(() => { toast('聲音載入失敗，重新整理試試。'); return []; });
       if (mineRun.dead) return;
       running = play({ to: c.duration, ...o, video, sounds: loaded, at: typeof o.at === 'function' ? o.at() : o.at,
-        onTime: (t, wait) => { strip.at(wait ? t - wait : t); const n = wait > 0.12 ? String(Math.min(3, Math.ceil(wait))) : ''; if (count.textContent !== n) count.textContent = n; o.onTime?.(t); } });
+        onTime: (t, wait) => { strip.at(wait ? t - wait : t); const n = wait > 0.12 ? String(Math.min(3, Math.ceil(wait))) : ''; if (count.textContent !== n) count.textContent = n; if (curtain && wait < 1.6) curtain.classList.add('open'); o.onTime?.(t); } });
     },
     stop() { running?.stop(); running = null; count.textContent = ''; },
     seek(t) { st.stop(); video.currentTime = t; strip.at(t); },
@@ -182,7 +183,7 @@ VIEWS.lobby = (main) => {
     if (editing) { if (c && editing.id === c.id) editing.sync(c); if (S.clips.some((x) => x.id === editing.id)) return; editing = null; }
     if (next === sig && shown) return;
     sig = next; shown = true; st?.stop(); st = null;
-    if (!c) { left.replaceChildren(h('div', { class: 'nosignal' }, h('h2', {}, '還沒有影片'), h('p', {}, '匯入一段 90 秒以內、有人講話的影片。遊戲會讀字幕、聽台詞、分好角色，再把人聲拿掉。'))); return; }
+    if (!c) { left.replaceChildren(h('div', { class: 'closed' }, h('h2', {}, '還沒有影片'), h('p', {}, '匯入一段 90 秒以內、有人講話的影片。遊戲會讀字幕、聽台詞、分好角色，再把人聲拿掉。'))); return; }
     st = stage();
     left.replaceChildren(st.el, h('section', { class: 'about' }, h('h2', {}, c.title),
       h('p', {}, `${mmss(c.duration)}，${c.roles.length} 個角色，${c.lines.length} 句台詞。`, c.lines.length === 0 ? '沒有抓到台詞，可以自己加，或直接自由發揮。' : ''),
@@ -376,7 +377,7 @@ VIEWS.recording = (main) => {
   };
 };
 
-VIEWS.mixing = (main) => { main.append(h('div', { class: 'nosignal' }, h('h2', {}, '正在把大家的聲音塞進影片'), h('p', {}, '幾秒鐘就好。')))
+VIEWS.mixing = (main) => { main.append(h('div', { class: 'closed' }, h('h2', {}, '正在把大家的聲音塞進影片'), h('p', {}, '幾秒鐘就好。')))
   ; return { update() {} }; };
 
 // ---------- 首映、投票、結果 ----------
@@ -389,8 +390,8 @@ function floatEmoji(emoji, who) {
   box.append(e);
 }
 
-function show(main) {
-  const s = S.show, st = stage(), panel = h('div', { class: 'col side' });
+function show(main, curtained) {
+  const s = S.show, st = stage(null, curtained), panel = h('div', { class: 'col side' });
   const pad = h('div', { class: 'emoji', role: 'group', 'aria-label': '送出反應' }, S.emoji.map((e) => h('button', { 'aria-label': e, onpointerdown: () => send('react', { emoji: e }), onkeydown: (k) => (k.key === 'Enter' || k.key === ' ') && send('react', { emoji: e }) }, e)));
   main.append(h('div', { class: 'col' }, st.el, pad), panel);
   const sound = loadSound(s.audio);
@@ -407,7 +408,7 @@ function show(main) {
 }
 
 VIEWS.screening = (main) => {
-  const v = show(main);
+  const v = show(main, true);
   const buffered = new Promise((r) => { const x = v.st.video; if (x.readyState >= 3) r(); else { x.addEventListener('canplay', r, { once: true }); setTimeout(r, 7000); } });
   Promise.all([v.sound, buffered]).then(() => send('loaded'), () => { toast('成品載入失敗，重新整理試試。'); send('loaded'); });
   return { update() {

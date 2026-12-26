@@ -16,7 +16,7 @@ import numpy as np
 from . import media
 from .models import Models
 
-COLORS = ["#ffd02e", "#4fd8ee", "#ff8a2b", "#54d66b", "#f65aa0", "#b99bff", "#ff6b5e", "#e9f0ff"]
+COLORS = ["#d9a640", "#7fa8dc", "#d4566a", "#68ad97", "#b98ad0", "#dd935f", "#9db0c4", "#d3c7ab"]
 MAX_ROLES = 6
 PUNCT = "，。！？、；：,.!?;:…~～"
 _strip = re.compile(r"[\s\W_]+")
