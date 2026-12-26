@@ -12,7 +12,7 @@
 
 ## 啟動
 
-需要 Python 3.10 到 3.13，以及約 4GB 可用記憶體。
+需要 Python 3.10 到 3.14，以及約 4GB 可用記憶體。
 
 - Windows：點兩下 `start.bat`
 - Mac／Linux：執行 `./start.sh`
