@@ -1,0 +1,9 @@
+aiohttp>=3.10
+sherpa-onnx>=1.12
+rapidocr>=3.4
+onnxruntime
+opencc-python-reimplemented
+numpy
+yt-dlp[default]
+deno
+static-ffmpeg
