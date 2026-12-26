@@ -12,8 +12,9 @@ BASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
 SENSE = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
 VOICE_ID = "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
 SEPARATOR = "UVR-MDX-NET-Voc_FT.onnx"
-# 去人聲和讀字幕會同時跑，各拿一半的核心
-THREADS = int(os.environ.get("MODEL_THREADS", max(2, min(8, (os.cpu_count() or 4) // 2))))
+# 核心多的電腦只用實體核心，超執行緒對這些模型沒有幫助
+_CORES = os.cpu_count() or 4
+THREADS = int(os.environ.get("MODEL_THREADS", _CORES if _CORES < 8 else min(8, _CORES // 2)))
 
 FILES = [
     (f"asr-models/{SENSE}.tar.bz2", f"{SENSE}/model.int8.onnx"),

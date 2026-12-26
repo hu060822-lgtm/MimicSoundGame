@@ -32,6 +32,7 @@ def setup(tmp_path, players=2, roles=2):
     c.load({"duration": 10, "width": 1280, "height": 720, "subtitles": True,
             "roles": [{"id": f"r{i+1}", "name": f"R{i+1}", "color": "#fff"} for i in range(roles)],
             "lines": [{"role": f"r{i % roles + 1}", "start": i, "end": i + 0.8, "text": f"第{i}句", "voice": None} for i in range(6)]})
+    c.backing = 1.0
     r.clips[c.id] = c
     r.clip_ready(c)
     return h, r, ps, c
@@ -162,3 +163,14 @@ def test_edit_is_sanitised(tmp_path):
         {"id": "l0", "role": "r1", "start": -3, "end": 1, "text": "前"},
         {"id": "l2", "role": "r1", "start": 1, "end": 2, "text": "  "}])
     assert [(l["text"], l["role"], l["start"], l["end"]) for l in c.lines] == [("前", "r1", 0, 1), ("後", "r1", 5, 10)]
+
+
+def test_cannot_record_before_voice_is_removed(tmp_path):
+    _, r, (a, b), c = setup(tmp_path)
+    c.backing = 0.5
+    r.start_casting(a)
+    with pytest.raises(Reject):
+        r.start_recording(a)
+    c.backing = 1.0
+    r.start_recording(a)
+    assert r.phase == "recording"

@@ -54,6 +54,16 @@ def job_analyze(src, out, vid, start, length):
         src.unlink(missing_ok=True)
 
 
+def job_backing(folder, i):
+    from .analyze import backing_step
+    return backing_step(Path(folder), i)
+
+
+def job_backing_fallback(folder):
+    from .analyze import backing_fallback
+    backing_fallback(Path(folder))
+
+
 class Server:
     def __init__(self, data):
         self.data = data
@@ -225,6 +235,7 @@ class Server:
                     clip.title = title[:40]
                 clip.load(data)
                 room.clip_ready(clip)
+                self.spawn(self.backing(room, clip))
             except media.MediaError as e:
                 clip.status, clip.error = "failed", str(e)
             except Exception as e:
@@ -232,6 +243,32 @@ class Server:
                 clip.status, clip.error = "failed", "分析失敗，換一段影片試試。"
             room.changed()
         self.spawn(run())
+
+    async def backing(self, room, clip):
+        """台詞出來後，在背景把人聲拿掉。"""
+        alive = lambda: self.rooms.get(room.code) is room and clip.id in room.clips
+        try:
+            i, total = 0, 1
+            while i < total:
+                if not alive():
+                    return
+                total = await self.heavy(job_backing, str(clip.folder), i)
+                i += 1
+                clip.backing = i / total
+                room.changed()
+        except Exception as e:
+            if not alive():
+                return
+            print("backing failed", repr(e), flush=True)
+            try:
+                await self.heavy(job_backing_fallback, str(clip.folder))
+                clip.backing = 1.0
+            except Exception as e:
+                print("backing fallback failed", repr(e), flush=True)
+                clip.status, clip.error = "failed", "拿不掉人聲，換一段影片試試。"
+                if room.clip_id == clip.id and room.phase == "casting":
+                    room.to_lobby()
+            room.changed()
 
     async def take(self, request):
         room, p = self.player(request)

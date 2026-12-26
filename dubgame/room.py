@@ -270,6 +270,8 @@ class Room:
         self.need_phase("casting")
         if self.duel:
             raise Reject("等這場對決結束。")
+        if self.clip.backing < 1:
+            raise Reject("還在拿掉原片的人聲，好了就能開錄。")
         for r in self.role_ids():  # 沒人選的角色，分給手上角色最少的人
             if r not in self.claims:
                 count = {q.id: 0 for q in self.online}

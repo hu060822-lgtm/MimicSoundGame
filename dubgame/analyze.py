@@ -1,14 +1,14 @@
 """把玩家匯入的影片變成一份劇本：每句台詞的時間、文字、是誰講的，以及去掉人聲的背景音。
 
-1. 聲音分離：人聲 / 背景
-2. 畫面字幕辨識（OCR）：找出字幕那一條，追蹤每一句出現和消失的時間
-3. 語音辨識：畫面沒有字幕的地方，用聽的補上
-4. 聲紋分群：聲音像的台詞歸給同一個角色
+1. 語音辨識：聽出每一句的時間與內容
+2. 畫面字幕辨識（OCR）：找出字幕那一條，有字幕的句子以字幕為準
+3. 聲紋分群：聲音像的台詞歸給同一個角色
+4. 去人聲：最慢，等台詞出來後才在背景一段一段做
 """
+import contextlib
 import re
 import unicodedata
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from pathlib import Path
 
@@ -279,35 +279,66 @@ def assign_roles(lines, count=None):
 
 # ---------- 主流程 ----------
 
-def isolate_voice(m, pcm, speech=None, chunk=5.2, fade=0.25):
-    """分段拿出人聲。模型一次固定處理 5.7 秒，切成剛好的長度最省時間，記憶體也壓得住。
+CHUNK, FADE = 5.2, 0.25  # 模型一次固定處理 5.7 秒，切成剛好的長度最省時間
 
-    speech 有給時，附近沒人說話的段落直接當作沒有人聲。
-    """
-    sr, total = media.SR, pcm.shape[1]
-    out, weight = np.zeros_like(pcm), np.zeros(total, "f4")
-    for a in range(0, total, int(chunk * sr)):
-        a0, b0 = max(0, a - int(fade * sr)), min(total, a + int((chunk + fade) * sr))
-        piece = pcm[:, a0:b0]
-        quiet = np.abs(piece).max() <= 1e-4 or speech is not None and not any(overlap(x - 0.5, y + 0.5, a0 / sr, b0 / sr) for x, y in speech)
-        if quiet:
-            piece = np.zeros_like(piece)
-        else:
-            raw = np.asarray(m.separator.process(sample_rate=sr, samples=np.ascontiguousarray(piece)).stems[0].data, "f4")
-            piece = np.zeros_like(piece)
-            n = min(raw.shape[1], piece.shape[1])
-            piece[:, :n] = raw[:, :n]
-        w = np.ones(b0 - a0, "f4")
-        ramp = np.linspace(0.001, 1, int(2 * fade * sr), dtype="f4")
-        if a0 > 0:
-            w[:len(ramp)] = np.minimum(w[:len(ramp)], ramp[:len(w)])
-        if b0 < total:
-            w[-len(ramp):] = np.minimum(w[-len(ramp):], ramp[::-1][-len(w):])
-        out[:, a0:b0] += piece * w
-        weight[a0:b0] += w
-        if b0 == total:
+
+def voice_windows(total):
+    """去人聲時每一段的取樣範圍，相鄰兩段重疊 2 x FADE 秒做交叉淡化。"""
+    step, pad = int(CHUNK * media.SR), int(FADE * media.SR)
+    out = []
+    for a in range(0, total, step):
+        out.append((max(0, a - pad), min(total, a + step + pad)))
+        if out[-1][1] == total:
             break
-    return out / weight
+    return out
+
+
+def isolate_window(m, pcm, window, speech):
+    """拿出一段裡的人聲，已乘上淡入淡出。附近沒人說話就直接當作沒有人聲。"""
+    sr, (a, b) = media.SR, window
+    piece, voice = pcm[:, a:b], np.zeros((2, b - a), "f4")
+    if np.abs(piece).max() > 1e-4 and any(overlap(x - 0.5, y + 0.5, a / sr, b / sr) for x, y in speech):
+        raw = np.asarray(m.separator.process(sample_rate=sr, samples=np.ascontiguousarray(piece)).stems[0].data, "f4")
+        n = min(raw.shape[1], b - a)
+        voice[:, :n] = raw[:, :n]
+    ramp = np.linspace(0, 1, int(2 * FADE * sr), dtype="f4")[:b - a]
+    if a > 0:
+        voice[:, :len(ramp)] *= ramp
+    if b < pcm.shape[1]:
+        voice[:, -len(ramp):] *= ramp[::-1]
+    return voice
+
+
+# 去人聲很慢，所以拆成一段一段的小工作在背景做，中間可以插進別人匯入的影片。
+
+def backing_step(folder: Path, i):
+    """處理第 i 段，回傳總段數。最後一段做完就寫出 backing.mp3。"""
+    pcm = np.load(folder / "original.npy", mmap_mode="r")
+    windows = voice_windows(pcm.shape[1])
+    voice = np.lib.format.open_memmap(folder / "voice.npy", "w+" if i == 0 else "r+", "float32", pcm.shape)
+    a, b = windows[i]
+    voice[:, a:b] += isolate_window(Models.get(), pcm, windows[i], np.load(folder / "speech.npy"))
+    voice.flush()
+    if i == len(windows) - 1:
+        media.write_mp3(np.asarray(pcm) - np.asarray(voice), folder / "backing.mp3")
+        del pcm, voice
+        clean_up(folder)
+    return len(windows)
+
+
+def backing_fallback(folder: Path):
+    """模型跑不動時的退路：有人說話的地方整段靜音。"""
+    pcm = np.load(folder / "original.npy")
+    for x, y in np.load(folder / "speech.npy"):
+        pcm[:, int(max(0, x - 0.1) * media.SR):int((y + 0.1) * media.SR)] = 0
+    media.write_mp3(pcm, folder / "backing.mp3")
+    clean_up(folder)
+
+
+def clean_up(folder):
+    for name in ("original.npy", "voice.npy", "speech.npy"):
+        with contextlib.suppress(OSError):
+            (folder / name).unlink(missing_ok=True)
 
 
 def subtitles(m, video, w, h, duration):
@@ -328,19 +359,16 @@ def analyze(src: Path, out: Path, progress=lambda text, ratio: None, start=0.0, 
     progress("載入辨識模型", 0.15)
     m = Models.get()
 
-    # 讀字幕和去人聲互不相干，同時做
-    with ThreadPoolExecutor(1) as side:
-        reading = side.submit(subtitles, m, out / "video.mp4", w, h, duration)
-        progress("把人聲和背景音分開", 0.2)
-        maybe = speech_segments(m, media.resample_mono_16k(pcm), sensitive=True)
-        vocals = isolate_voice(m, pcm, maybe)
-        media.write_mp3(pcm - vocals, out / "backing.mp3")
-        voice16 = media.resample_mono_16k(vocals)
-        progress("聽每一句台詞", 0.7)
-        speech = speech_segments(m, voice16)
-        heard = [p for a, b in speech for p in transcribe(m, voice16, a, b)]
-        progress("讀取字幕", 0.85)
-        subs = reading.result()
+    voice16 = media.resample_mono_16k(pcm)
+    np.save(out / "original.npy", pcm)
+    np.save(out / "speech.npy", np.array(speech_segments(m, voice16, sensitive=True), "f4").reshape(-1, 2))
+
+    # 直接聽原音：實測配樂蓋過人聲時也比先去背景再聽更準，還不用等
+    progress("聽每一句台詞", 0.2)
+    speech = speech_segments(m, voice16)
+    heard = [p for a, b in speech for p in transcribe(m, voice16, a, b)]
+    progress("讀取字幕", 0.4)
+    subs = subtitles(m, out / "video.mp4", w, h, duration)
 
     progress("分配角色", 0.95)
     lines = build_lines(subs, speech, heard)

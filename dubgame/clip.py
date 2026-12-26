@@ -11,6 +11,7 @@ class Clip:
         self.status, self.progress, self.ratio, self.error = "analyzing", "排隊中", 0, None
         self.duration, self.width, self.height, self.subtitles = 0, 0, 0, False
         self.roles, self.lines, self.voices = [], [], {}
+        self.backing = 0.0  # 去人聲的進度，1 才能開錄
 
     def load(self, data):
         for k in ("duration", "width", "height", "subtitles", "roles"):
@@ -27,7 +28,7 @@ class Clip:
     def public(self):
         out = {k: getattr(self, k) for k in ("id", "owner", "title", "status", "progress", "ratio", "error")}
         if self.status == "ready":
-            out.update({k: getattr(self, k) for k in ("duration", "width", "height", "subtitles", "roles", "lines")})
+            out.update({k: getattr(self, k) for k in ("duration", "width", "height", "subtitles", "roles", "lines", "backing")})
         return out
 
     def recluster(self, count):

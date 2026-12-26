@@ -183,11 +183,11 @@ VIEWS.lobby = (main) => {
     if (editing) { if (c && editing.id === c.id) editing.sync(c); if (S.clips.some((x) => x.id === editing.id)) return; editing = null; }
     if (next === sig && shown) return;
     sig = next; shown = true; st?.stop(); st = null;
-    if (!c) { left.replaceChildren(h('div', { class: 'closed' }, h('h2', {}, '還沒有影片'), h('p', {}, '匯入一段 90 秒以內、有人講話的影片。遊戲會讀字幕、聽台詞、分好角色，再把人聲拿掉。'))); return; }
+    if (!c) { left.replaceChildren(h('div', { class: 'closed' }, h('h2', {}, '還沒有影片'), h('p', {}, '匯入一段 90 秒以內、有人講話的影片。遊戲會讀字幕、聽台詞、分好角色，你們選角時它再把人聲拿掉。'))); return; }
     st = stage();
     left.replaceChildren(st.el, h('section', { class: 'about' }, h('h2', {}, c.title),
       h('p', {}, `${mmss(c.duration)}，${c.roles.length} 個角色，${c.lines.length} 句台詞。`, c.lines.length === 0 ? '沒有抓到台詞，可以自己加，或直接自由發揮。' : ''),
-      h('div', { class: 'row wrap' }, h('button', { onclick: () => preview('original.mp3') }, '看原片'), h('button', { onclick: () => preview('backing.mp3') }, '看消音版'), h('button', { onclick: () => st.stop() }, '停止'),
+      h('div', { class: 'row wrap' }, h('button', { onclick: () => preview('original.mp3') }, '看原片'), h('button', { onclick: () => clip().backing < 1 ? toast('還在拿掉人聲，等一下再聽。') : preview('backing.mp3') }, '看消音版'), h('button', { onclick: () => st.stop() }, '停止'),
         canEdit(c) && h('button', { onclick: () => { st.stop(); editing = editor(c, left, () => { editing = null; shown = false; paint(); }); } }, '校對台詞與角色'))));
   };
   return {
@@ -195,7 +195,7 @@ VIEWS.lobby = (main) => {
       list.replaceChildren(...S.clips.map((c) => h('li', { class: `${c.id === S.clip ? 'on' : ''} ${c.status}` },
         h('button', { class: 'pick', disabled: c.status !== 'ready' || !isHost(), 'aria-pressed': String(c.id === S.clip), onclick: () => { editing = null; shown = false; send('pick', { clip: c.id }); } },
           c.status === 'ready' ? h('img', { src: media(c, 'poster.jpg'), alt: '' }) : h('span', { class: 'thumb' }),
-          h('span', {}, h('strong', {}, c.title), h('small', {}, c.status === 'ready' ? `${nameOf(c.owner)} 匯入，${c.roles.length} 個角色` : c.status === 'failed' ? c.error : c.progress))),
+          h('span', {}, h('strong', {}, c.title), h('small', {}, c.status === 'ready' ? `${nameOf(c.owner)} 匯入，${c.roles.length} 個角色${c.backing < 1 ? `，去人聲 ${Math.round(c.backing * 100)}%` : ''}` : c.status === 'failed' ? c.error : c.progress))),
         c.status === 'analyzing' ? h('div', { class: 'meter', style: { '--p': c.ratio } }) : (c.owner === me || isHost()) && h('button', { class: 'quiet', 'aria-label': `刪除 ${c.title}`, onclick: () => send('drop', { clip: c.id }) }, '刪除'))));
       const mode = (id, title, text) => h('label', { class: `mode ${S.mode === id ? 'on' : ''}` }, h('input', { type: 'radio', name: 'mode', checked: S.mode === id, disabled: !isHost(), onchange: () => send('mode', { mode: id }) }), h('strong', {}, title), h('span', {}, text));
       foot.replaceChildren(h('fieldset', {}, h('legend', {}, '錄音方式'), mode('blind', '全員盲錄', '大家同時錄，首映前誰也聽不到誰。'), mode('turns', '輪流錄音', '一個一個來，後面的人可以接前面的話。')),
@@ -258,7 +258,7 @@ VIEWS.casting = (main) => {
       }));
       const left = clip().roles.filter((r) => !S.claims[r.id]).length;
       foot.replaceChildren(left ? h('p', { class: 'hint' }, `還有 ${left} 個角色沒人選，開錄時會自動分配。`) : '',
-        isHost() ? h('button', { class: 'primary big', disabled: !!S.duel, onclick: () => send('record') }, S.mode === 'blind' ? '進錄音室，全員盲錄' : '進錄音室，輪流錄') : h('p', { class: 'wait' }, `選好了就等 ${nameOf(S.host)} 開錄。`),
+        isHost() ? h('button', { class: 'primary big', disabled: !!S.duel || clip().backing < 1, onclick: () => send('record') }, clip().backing < 1 ? `正在拿掉人聲 ${Math.round(clip().backing * 100)}%` : S.mode === 'blind' ? '進錄音室，全員盲錄' : '進錄音室，輪流錄') : h('p', { class: 'wait' }, `選好了就等 ${nameOf(S.host)} 開錄。`),
         isHost() && h('button', { class: 'quiet', onclick: () => send('next') }, '回大廳換影片') || '');
     },
     unmount() { st.stop(); },

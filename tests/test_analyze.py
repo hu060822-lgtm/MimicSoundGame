@@ -44,3 +44,16 @@ def test_youtube_links(url, want):
 def test_other_links_are_refused(url):
     with pytest.raises(MediaError):
         youtube.parse(url)
+
+
+def test_voice_windows_join_without_gaps(tmp_path):
+    """假模型把聲音原封不動當成人聲，拼回來就該跟原音一樣。"""
+    from types import SimpleNamespace as N
+
+    from dubgame import analyze, media
+    pcm = np.random.default_rng(0).uniform(-.5, .5, (2, int(13.3 * media.SR))).astype("f4")
+    m = N(separator=N(process=lambda sample_rate, samples: N(stems=[N(data=samples)])))
+    total = np.zeros_like(pcm)
+    for a, b in analyze.voice_windows(pcm.shape[1]):
+        total[:, a:b] += analyze.isolate_window(m, pcm, (a, b), [(0, 99)])
+    assert np.abs(total - pcm).max() < 1e-3
