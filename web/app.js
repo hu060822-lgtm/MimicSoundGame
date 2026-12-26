@@ -158,7 +158,7 @@ function importer() {
     x.setRequestHeader('X-Token', token);
     prog.hidden = false; prog.textContent = '上傳中 0%';
     x.upload.onprogress = (e) => { prog.textContent = `上傳中 ${Math.round(e.loaded / e.total * 100)}%`; prog.style.setProperty('--p', e.loaded / e.total); };
-    x.onloadend = () => { prog.hidden = true; if (x.status !== 200) toast(x.responseText || '上傳中斷，請再試一次。'); };
+    x.onloadend = () => { prog.hidden = true; if (x.status !== 200) toast(x.status === 413 ? '檔案太大。公開網址一次最多收 100 MB，先把影片剪短再上傳。' : x.responseText || '上傳中斷，請再試一次。'); };
     x.send(f);
   } });
   const link = async (e) => { e.preventDefault(); if (!url.value.trim()) { toast('先貼上 YouTube 連結。'); return url.focus(); }

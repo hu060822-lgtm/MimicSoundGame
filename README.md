@@ -18,9 +18,15 @@
 - Mac／Linux：執行 `./start.sh`
 - Docker：`docker build -t dub . && docker run -p 8000:8000 dub`
 
-第一次會安裝套件並下載約 300MB 的辨識模型，之後開 http://localhost:8000 。
+第一次會安裝套件並下載約 300MB 的辨識模型。`start.bat` 和 `start.sh` 接著會印出一個 `https://….trycloudflare.com` 網址，傳給朋友就能用手機加入。
 
-要讓朋友用自己的手機加入，遊戲必須放在 **https** 網址上，因為瀏覽器只允許 https 網頁使用麥克風（`localhost` 除外）。YouTube 常會擋雲端主機，那時請改用上傳。
+- 拿到網址的人都能連進來，只傳給要一起玩的人。
+- 每次重開網址都會換，關掉視窗就停止對外開放。
+- 透過這個網址上傳，單一檔案上限是 100MB。
+
+不想對外開放就執行 `python -m dubgame`，只在這台電腦開 http://localhost:8000 。
+
+放到別的主機時也要用 **https** 網址，因為瀏覽器只允許 https 網頁使用麥克風（`localhost` 除外）。YouTube 常會擋雲端主機，那時請改用上傳。
 
 ## 辨識怎麼做的
 

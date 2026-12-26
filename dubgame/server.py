@@ -6,6 +6,7 @@ import multiprocessing
 import os
 import secrets
 import shutil
+import sys
 import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -401,5 +402,8 @@ def main():
         import static_ffmpeg
         static_ffmpeg.add_paths()  # 電腦沒裝 ffmpeg 就用套件自帶的
     port = int(os.environ.get("PORT", 8000))
+    if "--share" in sys.argv:
+        from .share import open_tunnel
+        open_tunnel(port)
     data = os.environ.get("DATA_DIR") or tempfile.mkdtemp(prefix="dubgame-")
     web.run_app(make_app(data), port=port, print=lambda *_: print(f"遊戲在 http://localhost:{port}", flush=True))
