@@ -32,7 +32,13 @@ def download():
         with tempfile.TemporaryDirectory(dir=MODEL_DIR) as tmp:
             part = Path(tmp) / Path(remote).name
             with urllib.request.urlopen(BASE + remote, timeout=60) as r, open(part, "wb") as f:
-                shutil.copyfileobj(r, f)
+                total, done, shown = int(r.headers.get("Content-Length") or 0), 0, 0
+                while chunk := r.read(1 << 20):
+                    f.write(chunk)
+                    done += len(chunk)
+                    if total and done * 10 // total > shown:
+                        shown = done * 10 // total
+                        print(f"  {shown * 10}%（{done >> 20} / {total >> 20} MB）", flush=True)
             if part.name.endswith(".tar.bz2"):
                 with tarfile.open(part) as t:
                     t.extractall(tmp, filter="data")
