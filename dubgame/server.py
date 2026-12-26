@@ -398,9 +398,7 @@ def make_app(data):
 
 
 def main():
-    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
-        import static_ffmpeg
-        static_ffmpeg.add_paths()  # 電腦沒裝 ffmpeg 就用套件自帶的
+    media.ensure_ffmpeg()
     port = int(os.environ.get("PORT", 8000))
     if "--share" in sys.argv:
         from .share import open_tunnel

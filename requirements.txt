@@ -6,4 +6,4 @@ opencc-python-reimplemented
 numpy
 yt-dlp[default]
 deno
-static-ffmpeg
+imageio-ffmpeg

@@ -1,6 +1,9 @@
 """所有 ffmpeg 相關的工作：檢查、轉檔、讀聲音與畫面、最後混音。"""
-import json
+import os
+import re
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -27,16 +30,38 @@ def _run(args, timeout=300):
 FF = ["ffmpeg", "-v", "error", "-y", "-protocol_whitelist", "file,pipe"]
 
 
+def ensure_ffmpeg():
+    """電腦沒裝 ffmpeg 就用 imageio-ffmpeg 套件裡附的那一份。"""
+    if shutil.which("ffmpeg"):
+        return
+    import imageio_ffmpeg
+    folder = Path(tempfile.gettempdir()) / "dubgame-bin"
+    target = folder / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    if not target.exists():
+        folder.mkdir(exist_ok=True)
+        shutil.copy(imageio_ffmpeg.get_ffmpeg_exe(), target)
+        target.chmod(0o755)
+    os.environ["PATH"] = str(folder) + os.pathsep + os.environ.get("PATH", "")
+
+
+def describe(path):
+    """從 ffmpeg 的說明文字讀出長度與內容，這樣就不必另外裝 ffprobe。"""
+    p = subprocess.run(["ffmpeg", "-hide_banner", "-protocol_whitelist", "file,pipe", "-i", str(path)],
+                       capture_output=True, timeout=30)
+    text = p.stderr.decode(errors="replace")
+    t = re.search(r"Duration: (\d+):(\d+):([\d.]+)", text)
+    size = re.search(r"Stream #.*Video:.*?[ ,](\d{2,5})x(\d{2,5})", text)
+    return {"duration": int(t[1]) * 3600 + int(t[2]) * 60 + float(t[3]) if t else 0,
+            "size": (int(size[1]), int(size[2])) if size else None, "audio": bool(re.search(r"Stream #.*Audio:", text))}
+
+
 def probe(path):
-    out = json.loads(_run(["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe", "-show_streams",
-                           "-show_format", "-of", "json", str(path)], 30))
-    kinds = {s["codec_type"] for s in out.get("streams", [])}
-    if "video" not in kinds:
-        raise MediaError("這個檔案裡沒有影片畫面。")
-    if "audio" not in kinds:
+    d = describe(path)
+    if not d["size"] or not d["duration"]:
+        raise MediaError("讀不到這個檔案的影片畫面，請換成 MP4 或 MOV 影片。")
+    if not d["audio"]:
         raise MediaError("這段影片沒有聲音，抓不到台詞。")
-    duration = float(out["format"].get("duration") or 0)
-    return duration
+    return d["duration"]
 
 
 def pick_range(duration, start, length):
@@ -51,10 +76,8 @@ def normalize(src, dst: Path, start=0.0, length=MAX_SECONDS):
     vf = "scale='if(gt(iw,ih),min(1280,iw),min(720,iw))':-2,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,fps=30"
     _run(FF + ["-ss", str(start), "-i", str(src), "-map", "0:v:0", "-an", "-t", str(length), "-vf", vf, "-c:v", "libx264",
                "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p", "-g", "30", "-movflags", "+faststart", str(dst)])
-    info = json.loads(_run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-                            "stream=width,height:format=duration", "-of", "json", str(dst)]))
-    s = info["streams"][0]
-    return s["width"], s["height"], round(float(info["format"]["duration"]), 2)
+    d = describe(dst)
+    return *d["size"], round(d["duration"], 2)
 
 
 def poster(video, dst, duration):
